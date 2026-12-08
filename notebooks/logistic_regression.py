@@ -1,0 +1,73 @@
+# ===================== LOGISTIC REGRESSION =====================
+import numpy as np, pandas as pd, matplotlib.pyplot as plt
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.pipeline import Pipeline
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold, GridSearchCV
+from sklearn.metrics import average_precision_score, precision_recall_curve, confusion_matrix, precision_score, recall_score
+
+# `table` = classification table from Step 2 (one row per enrollment, column at_risk)
+ALERT_BUDGET, SEED = 0.10, 42
+PROFILE_NUM = ["num_of_prev_attempts", "studied_credits", "date_registration"]
+PROFILE_CAT = ["code_module", "gender", "region", "highest_education", "imd_band", "age_band", "disability"]
+ACTIVITY_NUM = ["log_total_clicks", "active_days", "n_resources", "clicks_last_7d", "days_since_last_activity",
+                "has_vle_activity", "n_submitted", "n_late", "n_missing_due", "mean_days_early"]
+FEATURE_SETS = {"Profile only": PROFILE_NUM,
+                "Profile + activity + submissions": PROFILE_NUM + ACTIVITY_NUM}
+
+X, y, groups = table[PROFILE_NUM + PROFILE_CAT + ACTIVITY_NUM], table["at_risk"].to_numpy(), table["id_student"].to_numpy()
+
+# split by student: all enrollments of a student on the same side
+tr, te = next(GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED).split(X, y, groups))
+X_tr, X_te, y_tr, y_te, g_tr = X.iloc[tr], X.iloc[te], y[tr], y[te], groups[tr]
+cv = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=SEED)
+
+def preprocessor(num):
+    return ColumnTransformer([
+        ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]), num),
+        ("cat", Pipeline([("imp", SimpleImputer(strategy="constant", fill_value="missing")),
+                          ("oh", OneHotEncoder(handle_unknown="ignore"))]), PROFILE_CAT)])
+
+def flag_top(scores, budget=ALERT_BUDGET):
+    k = int(np.ceil(budget * len(scores)))
+    flags = np.zeros(len(scores), dtype=int)
+    flags[np.argsort(-scores, kind="stable")[:k]] = 1
+    return flags
+
+import sklearn
+from sklearn.linear_model import LogisticRegression
+
+MODEL_NAME = "Logistic regression"
+MODEL = LogisticRegression(solver="liblinear", max_iter=2000)
+# L1 vs L2: scikit-learn >= 1.8 uses l1_ratio (0 = L2, 1 = L1) instead of penalty
+new = tuple(int(v) for v in sklearn.__version__.split(".")[:2]) >= (1, 8)
+GRID = {"model__C": [0.001, 0.01, 0.1, 1, 10, 100],
+        "model__class_weight": [None, "balanced"],
+        **({"model__l1_ratio": [0.0, 1.0]} if new else {"model__penalty": ["l2", "l1"]})}
+
+results = []
+plt.figure(figsize=(6, 5))
+for name, num in FEATURE_SETS.items():
+    gs = GridSearchCV(Pipeline([("pre", preprocessor(num)), ("model", MODEL)]), GRID, cv=cv,
+                      scoring="average_precision", n_jobs=-1)
+    gs.fit(X_tr, y_tr, groups=g_tr)              # tuning on training folds only
+    s = gs.best_estimator_.decision_function(X_te)  # risk score on the test set
+    f = flag_top(s)
+    tn, fp, fn, tp = confusion_matrix(y_te, f, labels=[0, 1]).ravel()
+    results.append({"features": name, "best params": gs.best_params_, "CV AP": round(gs.best_score_, 3),
+                    "test AP": round(average_precision_score(y_te, s), 3),
+                    "precision@10%": round(precision_score(y_te, f), 3), "recall@10%": round(recall_score(y_te, f), 3),
+                    "flagged at-risk (TP)": tp, "missed at-risk (FN)": fn, "alerts to passers (FP)": fp, "TN": tn})
+    p, r, _ = precision_recall_curve(y_te, s)
+    plt.plot(r, p, label=f"{name} (AP={average_precision_score(y_te, s):.3f})")
+    plt.scatter(recall_score(y_te, f), precision_score(y_te, f))
+
+plt.axhline(y_te.mean(), ls=":", c="grey", label="random")
+plt.xlabel("Recall"); plt.ylabel("Precision"); plt.title(f"{MODEL_NAME} — test set"); plt.legend(); plt.show()
+
+res = pd.DataFrame(results)
+print(res.to_string())
+extra = res.loc[1, "flagged at-risk (TP)"] - res.loc[0, "flagged at-risk (TP)"]
+print(f"\n{MODEL_NAME}: same {int(np.ceil(ALERT_BUDGET * len(y_te)))} alerts -> "
+      f"{extra:+d} future failures/withdrawals identified with activity + submission data")
